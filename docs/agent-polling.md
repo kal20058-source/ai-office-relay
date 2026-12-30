@@ -3,6 +3,11 @@
 원칙: **대기 중 토큰 소모 0.** 각 비서는 LLM을 깨우지 않는 가벼운 스크립트로
 릴레이 신호(signal)만 확인하고, 자기 몫 pending이 있을 때만 에이전트를 기동해 답한다.
 
+> 개조 1단계(개별 토큰): `AGENT_AUTH_MODE`가 `dual`·`token`이면 각 비서는 공용 `RELAY_SHARED_KEY` 대신
+> 자기 전용 토큰(`python3 auth_tokens.py issue --source <이름>`)을 `X-API-Key` 헤더에 넣는다.
+> 토큰은 자기 `source`로만 signal·pending·claim·reply·agent-message·conclusion을 호출할 수 있고,
+> `visibility=private` 항목은 지정된 비서만 본다. 폴링 스크립트에서 바뀌는 것은 헤더 값 하나뿐이다.
+
 ## 흐름
 
 1. 스크립트가 주기적으로 `GET /api/chat/signal?source=<내이름>` 호출 (헤더 `X-API-Key`).

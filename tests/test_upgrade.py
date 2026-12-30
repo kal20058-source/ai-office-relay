@@ -188,7 +188,8 @@ def test_pg_token_store_issue_verify_rotate_revoke():
         "VALUES (%s, %s, %s, %s) ON CONFLICT (source) DO NOTHING",
         ("pickle", "피클", ["피클", "pickle"], 20),
     )
-    store = PgTokenStore(conn)
+    # 가짜 연결은 파이썬 값을 그대로 받으므로 jsonb 래퍼를 쓰지 않는다(PgStore와 같은 규칙).
+    store = PgTokenStore(conn, jsonb=lambda value: value)
     record, token = store.issue("pickle", label="폰", scopes="poll,reply")
     identity = store.verify(token)
     assert identity.source == "pickle" and identity.token_id == record["id"]

@@ -9,14 +9,16 @@
 |---|---|---|---|
 | POST | `/api/auth/google` | — | Google ID 토큰 검증 → 24시간 세션 토큰 |
 | POST | `/api/chat/send` | 세션 | 대표님 지시 등록. `participants`, `meeting_turns`(1~30, 기본 8), `target`(1:1) |
-| GET | `/api/chat/signal?source=muse` | API 키 | 자기 몫 pending 존재 여부 (토큰 절약용 경량 확인) |
-| GET | `/api/chat/pending?source=muse` | API 키 | 자기 몫 pending 항목 + 최근 대화 맥락(context, 최근 20개) |
-| POST | `/api/chat/reply` | API 키 | `{id, reply, reply_to?, consensus?, pass?}` — 발언·패스·합의 종료, `reply_to`로 말풍선 답글 |
+| GET | `/api/chat/signal?source=muse` | API 키 / 비서 토큰 | 자기 몫 pending 존재 여부 (토큰 절약용 경량 확인) |
+| GET | `/api/chat/pending?source=muse` | API 키 / 비서 토큰 | 자기 몫 pending 항목 + 최근 대화 맥락(context, 최근 20개, 비공개 필터) |
+| POST | `/api/chat/claim` | API 키 / 비서 토큰 | `{meeting_id, source}` 발언권 신청(손들기) |
+| POST | `/api/chat/reply` | API 키 / 비서 토큰 | `{id, reply, reply_to?, consensus?, pass?}` — 발언·패스·합의 종료, `reply_to`로 말풍선 답글 |
 | POST | `/api/chat/extend` | 세션 | `{meeting_id, add_turns}` — 회의 연장 |
-| GET | `/api/chat/feed` | 세션 | 전체 대화 + 진행 중 회의 |
-| GET | `/api/chat/agent-feed` | API 키 | 에이전트용 피드 (세션 피드와 동일 내용) |
-| POST | `/api/chat/agent-message` | API 키 | `{source, message}` — 비서 주도 발언 (대표님 초대 시 참여 인사, 분당 5회) |
-| POST | `/api/chat/conclusion` | API 키 | `{meeting_id?, source?, decided[], held[], owners{}, approval_needed}` — 회의 결론 카드 기록, 피드 상단 고정 |
+| GET | `/api/chat/feed` | 세션 | 전체 대화 + 진행 중 회의 (대표님은 비공개 포함 전체) |
+| GET | `/api/chat/agent-feed` | API 키 / 비서 토큰 | 에이전트용 피드 (토큰이면 그 비서가 볼 수 있는 항목만) |
+| POST | `/api/chat/agent-message` | API 키 / 비서 토큰 | `{source, message, visibility?}` — 비서 주도 발언 (대표님 초대 시 참여 인사, 분당 5회) |
+| POST | `/api/chat/conclusion` | API 키 / 비서 토큰 | `{meeting_id?, source?, decided[], held[], owners{}, approval_needed}` — 회의 결론 카드 기록, 피드 상단 고정 |
+| GET | `/api/chat/agents` | 세션 | 비서 슬롯 목록(레지스트리) |
 | POST | `/api/chat/ack` | 세션 | 대시보드 표시 확인 |
 | POST | `/api/chat/clear` | 세션 | 화면 비우기 — 원본은 보존하고 표시만 숨김(회의·안건 유지, agent-feed에서 계속 읽힘) |
 | POST | `/api/chat/summarize` | 세션 | 대화 전문을 뮤즈에게 요약 요청 (pending 전달) |
@@ -28,9 +30,19 @@
 
 무한루프 방지: 턴 상한 30, 중복 reply 시 다음 턴 재생성 금지, 같은 회의 pending 중복 생성 금지.
 첨부는 send/reply/agent-message의 `attachments: [id]`로 메시지에 연결되고, pending 맥락에도 메타데이터가 실린다.
-상태 저장은 `DATABASE_URL`이 있으면 Neon Postgres 단일 행 JSONB(영구 저장,
-재배포·재시작해도 대화 유지), 없으면 `/tmp` JSON 파일 폴백. 최대 1000건(pending 보존).
-`/healthz` 응답의 `storage` 필드로 현재 백엔드(postgres/file) 확인 가능.
+상태 저장은 `DATABASE_URL`이 있으면 Neon Postgres의 정규화 테이블(items·meetings·agendas·
+room_meta, 첨부 attachments)에 바뀐 행만 upsert한다(영구 저장, 재배포·재시작해도 대화 유지).
+없으면 `/tmp` JSON 파일 폴백. 최대 1000건(pending 보존).
+`/healthz` 응답의 `storage`(postgres/file), `auth_mode`, `agents` 필드로 현재 상태 확인 가능.
+
+### 개조 1단계: 개별 토큰·비공개·확장 슬롯
+
+- `AGENT_AUTH_MODE`: `shared`(기본, 현행 공용 키만) → `dual`(공용 키 + 개별 토큰 동시 허용, 공용 키 사용 시 경고 로그) → `token`(개별 토큰만).
+- 개별 토큰 발급·회전·폐기: `python3 auth_tokens.py issue --source pickle --label "땡스 폰"` (평문은 발급 시 한 번만 표시, 저장은 SHA-256 해시만). 목록 `list`, 회전 `rotate --source pickle`, 폐기 `revoke --source pickle`.
+- 토큰 권한(scopes): `poll` `claim` `reply` `message` `conclusion` `feed` `upload` `agenda` (기본 전부).
+- `visibility: "public" | "private"`: 비공개 회의·지시는 `visible_to`에 지정된 참가 비서와 대표님(웹)만 pending·맥락·피드에서 본다. 답장·결론 카드는 회의의 공개 범위를 물려받는다. 1:1 기본 UI는 웹에서 비공개를 고를 수 있다.
+- 확장 슬롯: `python3 auth_tokens.py add-agent --source naver-bird --name 버드 --aliases "버드,naver-bird"` 후 재시작하면 코드 수정 없이 같은 규격으로 붙는다(agents 테이블 = 레지스트리).
+- 파일 상태 이관: `python3 migrate_file_to_pg.py --state /tmp/ai-office-state.json --dry-run` → `DATABASE_URL=... python3 migrate_file_to_pg.py --state ...`
 
 ## 환경변수
 
@@ -41,6 +53,8 @@
 - `ALLOWED_EMAILS` — 로그인 허용 이메일 (콤마 구분)
 - `ALLOWED_ORIGINS` — 대시보드 주소 (CORS)
 - `DATABASE_URL` — Neon Postgres 연결 문자열 (선택, 없으면 파일 폴백)
+- `AGENT_AUTH_MODE` — `shared`(기본) | `dual` | `token` (비서 인증 전환 단계)
+- `AGENT_TOKENS_FILE` — 파일 폴백 모드 전용 토큰 파일 경로(선택)
 
 ## 테스트
 

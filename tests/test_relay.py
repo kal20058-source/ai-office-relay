@@ -469,48 +469,79 @@ def test_summary_reply_appears_in_feed_as_card(session_headers):
 
 # ---------------------------------------------------------------- Postgres 저장
 
-def _fake_psycopg_modules(db):
-    """실제 DB 없이 PostgresStore를 검증하는 가짜 psycopg."""
-    import types
+def test_postgres_store_persists_across_instances():
+    """정규화 PgStore: 가짜 연결로 저장→재인스턴스 복원, 바뀐 행만 다시 쓴다."""
+    from fake_pg import FakeDatabase, fake_connector
+    from storage_pg import PgStore
 
-    class FakeCursor:
-        def fetchone(self):
-            return (db["data"],) if "data" in db else None
-
-    class FakeConn:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def execute(self, sql, params=None):
-            if sql.startswith("INSERT INTO state"):
-                db["data"] = params[0]
-            return FakeCursor()
-
-    psycopg = types.ModuleType("psycopg")
-    psycopg.connect = lambda url, **kw: FakeConn()
-    types_mod = types.ModuleType("psycopg.types")
-    json_mod = types.ModuleType("psycopg.types.json")
-    json_mod.Jsonb = lambda value: value
-    return {"psycopg": psycopg, "psycopg.types": types_mod,
-            "psycopg.types.json": json_mod}
-
-
-def test_postgres_store_persists_across_instances(monkeypatch):
-    db = {}
-    for name, mod in _fake_psycopg_modules(db).items():
-        monkeypatch.setitem(sys.modules, name, mod)
-    store1 = main.PostgresStore("postgresql://fake/db")
+    db = FakeDatabase()
+    connector = fake_connector(db)
+    store1 = PgStore("postgresql://fake/db", connector=connector)
+    assert store1.backend == "postgres"
     assert store1.state["items"] == [] and store1.state["meetings"] == {}
     assert store1.state["agendas"] == []
-    store1.state["items"].append({"id": "x", "status": "done", "acked": True})
+
+    item = main.new_item(message="첫 지시", source="web", seq=1, display_seq=1,
+                         created_at="2026-12-31T00:00:00+00:00")
+    store1.state["items"].append(item)
+    store1.state["items"].append(main.new_item(
+        message="", source="pickle", status="pending", meeting_id="m1",
+        visibility="private", visible_to=["pickle"], seq=2, display_seq=2,
+        created_at="2026-12-31T00:00:01+00:00"))
+    store1.state["next_seq"] = 3
+    store1.state["meetings"]["m1"] = {
+        "meeting_id": "m1", "topic": "비밀 회의", "participants": ["pickle"],
+        "mode": "free", "meeting_turns": 4, "ended": False, "consensus": False,
+        "speech_count": 0, "passes": [], "claim_queue": ["pickle"],
+        "mentioned": [], "last_activity": 1.5, "visibility": "private",
+        "visible_to": ["pickle"], "seq": 1,
+    }
+    store1.state["agendas"].append({"id": "a1", "title": "안건", "status": "waiting",
+                                    "meeting_id": None, "created_at": "2026-12-31T00:00:00+00:00",
+                                    "updated_at": "2026-12-31T00:00:00+00:00",
+                                    "created_by": "web"})
+    store1.state["guide_downloads"] = {"total": 3, "days": {"2026-12-31": 3}}
     store1.save()
+
     # 재배포 시뮬레이션: 새 인스턴스가 같은 DB에서 복원
-    store2 = main.PostgresStore("postgresql://fake/db")
-    assert [i["id"] for i in store2.state["items"]] == ["x"]
-    assert store2.backend == "postgres"
+    store2 = PgStore("postgresql://fake/db", connector=connector)
+    assert [i["id"] for i in store2.state["items"]] == [i["id"] for i in store1.state["items"]]
+    assert store2.state["items"][1]["visibility"] == "private"
+    assert store2.state["items"][1]["visible_to"] == ["pickle"]
+    assert store2.state["items"][0]["created_at"].startswith("2026-12-31T00:00:00")
+    assert store2.state["meetings"]["m1"]["claim_queue"] == ["pickle"]
+    assert store2.state["meetings"]["m1"]["last_activity"] == 1.5
+    assert store2.state["agendas"][0]["title"] == "안건"
+    assert store2.state["guide_downloads"]["total"] == 3
+    assert store2.state["next_seq"] == 3
+
+    # 바뀐 행만 다시 쓴다: 아무것도 안 바꾸면 쓰기 없음, 하나 바꾸면 그 행만
+    from contextlib import contextmanager
+
+    writes = []
+    original_transaction = store2.conn.transaction
+
+    @contextmanager
+    def spy_transaction():
+        with original_transaction() as conn:
+            original_execute = conn.execute
+
+            def spy(sql, params=None):
+                if sql.startswith(("INSERT INTO items", "DELETE FROM")):
+                    writes.append(sql.split()[2])
+                return original_execute(sql, params)
+
+            conn.execute = spy
+            yield conn
+
+    store2.conn.transaction = spy_transaction
+    store2.save()
+    assert writes == []
+    store2.state["items"][1]["status"] = "done"
+    store2.save()
+    assert writes == ["items"]
+    store3 = PgStore("postgresql://fake/db", connector=connector)
+    assert store3.state["items"][1]["status"] == "done"
 
 
 def test_make_store_falls_back_without_database_url(monkeypatch):
@@ -833,7 +864,7 @@ def test_guide_download_counter_public_and_persistent():
 def test_healthz_reports_version():
     body = client.get("/healthz").json()
     assert body["ok"] is True
-    assert body["version"].startswith("2026.12.13")
+    assert body["version"].startswith("2026.12.31")
 # ---------------------------------------------------------------- 첨부 파일
 
 def upload(headers, name="photo.png", data=b"\x89PNG-fake", ctype="image/png"):

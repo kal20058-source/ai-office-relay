@@ -33,7 +33,7 @@
 상태 저장은 `DATABASE_URL`이 있으면 Neon Postgres의 정규화 테이블(items·meetings·agendas·
 room_meta, 첨부 attachments)에 바뀐 행만 upsert한다(영구 저장, 재배포·재시작해도 대화 유지).
 없으면 `/tmp` JSON 파일 폴백. 최대 1000건(pending 보존).
-`/healthz` 응답의 `storage`(postgres/file), `auth_mode`, `agents` 필드로 현재 상태 확인 가능.
+`/healthz` 응답의 `storage`(postgres/file), `auth_mode`, `agents`, `claude_webhook` 필드로 현재 상태 확인 가능.
 
 ### 개조 1단계: 개별 토큰·비공개·확장 슬롯
 
@@ -55,6 +55,16 @@ room_meta, 첨부 attachments)에 바뀐 행만 upsert한다(영구 저장, 재�
 - `DATABASE_URL` — Neon Postgres 연결 문자열 (선택, 없으면 파일 폴백)
 - `AGENT_AUTH_MODE` — `shared`(기본) | `dual` | `token` (비서 인증 전환 단계)
 - `AGENT_TOKENS_FILE` — 파일 폴백 모드 전용 토큰 파일 경로(선택)
+- `CLAUDE_ROUTINE_FIRE_URL` — Claude Code Routines Fire URL. 비면 클로드 웹훅 완전 비활성(기본)
+- `CLAUDE_ROUTINE_FIRE_TOKEN` — 같은 루틴의 Bearer 토큰(`sk-ant-oat01-...`). 비면 웹훅 완전 비활성
+- `CLAUDE_WEBHOOK_MODE` — `mention`(기본, @클로드 지목·1:1·순서제만) | `all` | `off`
+- `CLAUDE_WEBHOOK_COOLDOWN_SEC` — 같은 초의 중복·폭주 발송 방지 간격(기본 20)
+
+## 클로드 루틴 웹훅
+
+클로드(`claude`) 몫 pending이 지목·1:1·순서제로 "직접" 필요할 때만 Claude Pro 루틴의
+Fire URL을 POST 해 클로드를 깨운다(유료 API 과금 없음, 자유 토론 무지목 브로드캐스트는 미발송).
+설정·발송 형식·루틴 프롬프트 주의사항은 [docs/claude-routine-webhook.md](docs/claude-routine-webhook.md) 참조.
 
 ## 테스트
 

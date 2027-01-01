@@ -43,6 +43,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import AfterValidator, BaseModel, Field, model_validator
 
+import claude_webhook
 from agents import AgentRegistry
 from auth_tokens import ALL_SCOPES, AgentIdentity, build_token_store
 from storage_pg import (
@@ -821,6 +822,26 @@ def queue_turn(meeting: dict, turn_index: int, message: str) -> dict:
     return item
 
 
+def notify_claude_pending(meeting_id: Optional[str], origin: str = "web") -> int:
+    """클로드 몫 pending이 생겼거나 지목이 붙었을 때 루틴 웹훅을 (조건부) 예약한다.
+
+    발송 여부·형식은 claude_webhook 모듈이 결정한다(환경변수 미설정 시 완전 비활성).
+    origin은 이 pending을 만든 발화자("web" 또는 비서 source) — 클로드 자신의
+    발언으로는 깨우지 않는다. 웹훅 쪽 문제는 본 요청에 전파하지 않는다.
+    """
+    try:
+        items = [
+            i for i in store.state["items"]
+            if i.get("source") == claude_webhook.TARGET_SOURCE
+            and i.get("status") == "pending"
+            and (meeting_id is None or i.get("meeting_id") == meeting_id)
+        ]
+        return claude_webhook.notify_pending(items, origin=origin)
+    except Exception as exc:
+        print(f"[claude-webhook] 건너뜀 {type(exc).__name__}")
+        return 0
+
+
 def has_pending(meeting_id: str, source: str) -> bool:
     return any(
         i["meeting_id"] == meeting_id
@@ -899,7 +920,8 @@ APP_VERSION = "2026.12.31-stage1-upgrade"
 @app.get("/healthz")
 def healthz():
     return {"ok": True, "storage": store.backend, "version": APP_VERSION,
-            "auth_mode": agent_auth_mode(), "agents": len(AGENTS)}
+            "auth_mode": agent_auth_mode(), "agents": len(AGENTS),
+            "claude_webhook": claude_webhook.status()}
 
 
 # ---------------------------------------------------------------- 공개 카운터
@@ -1015,6 +1037,8 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
                     + attachment_context(attached)),
                     mentioned)
             store.save()
+            # @클로드 지목이 붙은 claude pending(새 항목 또는 기존 항목)이면 루틴 웹훅
+            notify_claude_pending(meeting["meeting_id"], origin="web")
             return {"meeting_id": meeting["meeting_id"], "interjected": True,
                     "mentioned": mentioned, "reply_to": reply_to,
                     "participants": list(meeting["participants"]),
@@ -1081,6 +1105,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
                 mentioned,
             )
             store.save()
+            notify_claude_pending(meeting_id, origin="web")
             return {"meeting_id": meeting_id, "mode": "free",
                     "delivered_to": [i["source"] for i in created],
                     "mentioned": mentioned, "reply_to": reply_to,
@@ -1099,6 +1124,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
         prompt += attachment_context(attached)
         first = queue_turn(meeting, 1, prompt)
         store.save()
+        notify_claude_pending(meeting_id, origin="web")
     return {"meeting_id": meeting_id, "mode": "round",
             "first_turn_id": first["id"], "assignee": first["source"],
             "reply_to": reply_to,
@@ -1318,6 +1344,8 @@ def chat_reply(body: ReplyIn, auth: AgentIdentity = Depends(require_agent)):
         if meeting and meeting.get("mode") == "free" and not meeting["ended"]:
             result = _free_reply(body, item, meeting)
             store.save()
+            # 후속 pending 생성의 발화자는 방금 답한 비서다(클로드 자신이면 깨우지 않음).
+            notify_claude_pending(item.get("meeting_id"), origin=item["source"])
             return result
 
         item["status"] = "done"
@@ -1354,6 +1382,8 @@ def chat_reply(body: ReplyIn, auth: AgentIdentity = Depends(require_agent)):
                     )
                     next_item = queue_turn(meeting, next_index, prompt)
         store.save()
+        if next_item is not None:
+            notify_claude_pending(item.get("meeting_id"), origin=item["source"])
     return {
         "ok": True,
         "duplicate": False,
@@ -1414,6 +1444,8 @@ def chat_extend(body: ExtendIn, email: str = Depends(require_session)):
                 else:
                     meeting["ended"] = True
         store.save()
+        if revived is not None:
+            notify_claude_pending(body.meeting_id, origin="web")
     return {
         "ok": True,
         "meeting_turns": new_total,

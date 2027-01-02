@@ -33,7 +33,7 @@
 상태 저장은 `DATABASE_URL`이 있으면 Neon Postgres의 정규화 테이블(items·meetings·agendas·
 room_meta, 첨부 attachments)에 바뀐 행만 upsert한다(영구 저장, 재배포·재시작해도 대화 유지).
 없으면 `/tmp` JSON 파일 폴백. 최대 1000건(pending 보존).
-`/healthz` 응답의 `storage`(postgres/file), `auth_mode`, `agents`, `claude_webhook` 필드로 현재 상태 확인 가능.
+`/healthz` 응답의 `storage`(postgres/file), `auth_mode`, `agents`, `claude_webhook`, `gemini` 필드로 현재 상태 확인 가능.
 
 ### 개조 1단계: 개별 토큰·비공개·확장 슬롯
 
@@ -59,6 +59,17 @@ room_meta, 첨부 attachments)에 바뀐 행만 upsert한다(영구 저장, 재�
 - `CLAUDE_ROUTINE_FIRE_TOKEN` — 같은 루틴의 Bearer 토큰(`sk-ant-oat01-...`). 비면 웹훅 완전 비활성
 - `CLAUDE_WEBHOOK_MODE` — `mention`(기본, @클로드 지목·1:1·순서제만) | `all` | `off`
 - `CLAUDE_WEBHOOK_COOLDOWN_SEC` — 같은 초의 중복·폭주 발송 방지 간격(기본 20)
+- `GEMINI_API_KEY` — Google AI Studio 무료 API 키. 비면 제미나이 완전 비활성(`gemini: "disabled"`)
+- `GEMINI_MODEL` — 선택. 기본 `gemini-helium`(2026-12 기준 무료 티어 안정 모델). 무료 한도가 큰 대안: `gemini-3.5-flash-lite`
+- `GEMINI_CONTEXT_ITEMS` — 선택. 직전 공개 발언 몇 개를 보낼지(기본 4, 최대 5)
+
+## 제미나이 참여자 (Google AI Studio 무료 API)
+
+제미나이(`gemini`)는 서버 내부 어댑터가 대표님의 직접 지목에만 1회 응답한다.
+`@제미나이`/`@gemini`(대소문자 무시)로 지목한 대표님 메시지에만 호출하고,
+비서끼리 호명이나 일반 자유 토론에서는 호출하지 않는다(무한 루프·한도 방지).
+전체 기록이 아니라 질문 + 직전 공개 발언 3~5개만 보내며, 429·오류에는 재시도 없이
+방에 짧은 안내만 남긴다. 자세한 설정·주의사항은 [docs/gemini-participant.md](docs/gemini-participant.md) 참조.
 
 ## 클로드 루틴 웹훅
 

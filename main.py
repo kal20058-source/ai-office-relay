@@ -44,6 +44,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import AfterValidator, BaseModel, Field, model_validator
 
 import claude_webhook
+import gemini_adapter
 from agents import AgentRegistry
 from auth_tokens import ALL_SCOPES, AgentIdentity, build_token_store
 from storage_pg import (
@@ -842,6 +843,126 @@ def notify_claude_pending(meeting_id: Optional[str], origin: str = "web") -> int
         return 0
 
 
+def gemini_public_context(exclude_id: Optional[str] = None) -> list[dict]:
+    """제미나이에 넘길 직전 공개 발언만 추린다(비공개·대기·패스·안내·요약 제외).
+
+    무료 티어 토큰 한도와 학습 활용 리스크를 줄이기 위해 전체 기록은 보내지 않는다.
+    """
+    limit = gemini_adapter.context_limit()
+    if limit <= 0:
+        return []
+    out: list[dict] = []
+    for i in store.state["items"]:
+        if exclude_id and i.get("id") == exclude_id:
+            continue
+        if (i.get("visibility") or "public") == "private":
+            continue
+        if i.get("status") != "done" or i.get("passed"):
+            continue
+        if i.get("kind") in ("summary", "conclusion", "notice"):
+            continue
+        text = item_text(i).strip()
+        if not text:
+            continue
+        name = (NAMES["web"] if i.get("source") == "web"
+                else NAMES.get(i.get("source"), i.get("source")))
+        out.append({"source": i.get("source"), "name": name, "text": text})
+    return out[-limit:]
+
+
+def _apply_gemini_result(result: dict) -> None:
+    """제미나이 응답(또는 짧은 오류 안내)을 방에 반영한다. 새 pending은 만들지 않는다."""
+    text = result.get("text") or gemini_adapter.ERROR_NOTICE_GENERIC
+    is_error = bool(result.get("is_error"))
+    web_item_id = result.get("web_item_id")
+    meeting_id = result.get("meeting_id")
+    with store.lock:
+        _ensure_state(store.state)
+        web_item = find_item(web_item_id)
+        if meeting_id is None and web_item is not None:
+            meeting_id = web_item.get("meeting_id")
+        meeting = store.state["meetings"].get(meeting_id or "")
+        # 이 질문으로 생긴 제미나이 pending이 있으면 그 말풍선을 답으로 채운다.
+        pending_item = None
+        if meeting_id:
+            base_seq = web_item.get("seq", -1) if web_item is not None else -1
+            for i in store.state["items"]:
+                if (i.get("source") == gemini_adapter.TARGET_SOURCE
+                        and i.get("status") == "pending"
+                        and i.get("meeting_id") == meeting_id
+                        and i.get("seq", 0) > base_seq):
+                    pending_item = i
+                    break
+        visibility = "public"
+        visible_to: list[str] = []
+        if web_item is not None:
+            visibility = web_item.get("visibility", "public")
+            visible_to = list(web_item.get("visible_to") or [])
+        elif meeting:
+            visibility = meeting.get("visibility", "public")
+            visible_to = list(meeting.get("visible_to") or [])
+        if (visibility == "private"
+                and gemini_adapter.TARGET_SOURCE not in visible_to):
+            visible_to = sorted(set(visible_to + [gemini_adapter.TARGET_SOURCE]))
+        source_meta = meeting or web_item or {}
+        topic = source_meta.get("topic")
+        participants = list(source_meta.get("participants")
+                            or [gemini_adapter.TARGET_SOURCE])
+        if pending_item is not None:
+            pending_item["status"] = "done"
+            pending_item["reply"] = text
+            pending_item["replied_at"] = now_iso()
+            pending_item["kind"] = "notice" if is_error else "chat"
+            pending_item["mentioned"] = []
+            if web_item_id and not pending_item.get("reply_to"):
+                pending_item["reply_to"] = web_item_id
+            touch_display(pending_item)
+        else:
+            store.state["items"].append(new_item(
+                message="", source=gemini_adapter.TARGET_SOURCE, status="done",
+                kind="notice" if is_error else "chat",
+                reply=text, replied_at=now_iso(), mentioned=[],
+                mode=source_meta.get("mode", "free") or "free",
+                meeting_id=meeting_id, topic=topic,
+                meeting_turns=source_meta.get("meeting_turns"),
+                participants=participants,
+                target=source_meta.get("target"),
+                reply_to=web_item_id,
+                agenda_id=source_meta.get("agenda_id"),
+                visibility=visibility, visible_to=visible_to,
+            ))
+        # 자유 토론이면 발언 수에 반영하되, 후속 pending은 만들지 않는다(1회 응답·무한 루프 방지).
+        if meeting and not meeting.get("ended") and meeting.get("mode") == "free":
+            meeting["speech_count"] = meeting.get("speech_count", 0) + 1
+            meeting["last_speaker"] = gemini_adapter.TARGET_SOURCE
+            meeting["passes"] = []
+            meeting["mentioned"] = []
+            meeting["last_activity"] = time.time()
+            if meeting["speech_count"] >= meeting["meeting_turns"]:
+                end_meeting(meeting)
+        store.save()
+
+
+def notify_gemini_question(meeting_id: Optional[str], web_item: Optional[dict],
+                           message: str) -> int:
+    """대표님이 @제미나이/@gemini로 직접 지목한 메시지만 제미나이에게 1회 묻는다."""
+    try:
+        if web_item is None or not gemini_adapter.should_respond("web", message):
+            return 0
+        context = gemini_public_context(exclude_id=web_item.get("id"))
+        return gemini_adapter.notify_question(
+            web_item_id=web_item.get("id") or "",
+            meeting_id=meeting_id,
+            question=message,
+            context=context,
+            callback=_apply_gemini_result,
+            source="web",
+        )
+    except Exception as exc:
+        print(f"[gemini] 건너뜀 {type(exc).__name__}")
+        return 0
+
+
 def has_pending(meeting_id: str, source: str) -> bool:
     return any(
         i["meeting_id"] == meeting_id
@@ -921,7 +1042,8 @@ APP_VERSION = "2026.12.31-stage1-upgrade"
 def healthz():
     return {"ok": True, "storage": store.backend, "version": APP_VERSION,
             "auth_mode": agent_auth_mode(), "agents": len(AGENTS),
-            "claude_webhook": claude_webhook.status()}
+            "claude_webhook": claude_webhook.status(),
+            "gemini": gemini_adapter.status()}
 
 
 # ---------------------------------------------------------------- 공개 카운터
@@ -1009,21 +1131,20 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
                 meeting["visibility"] = body.visibility
                 meeting["visible_to"] = visible_to_for(
                     body.visibility, meeting["participants"])
-            store.state["items"].append(
-                new_item(
-                    message=message, source="web", status="done", acked=True,
-                    mode=meeting.get("mode", "free"), mentioned=mentioned,
-                    meeting_id=meeting["meeting_id"], topic=meeting["topic"],
-                    meeting_turns=meeting["meeting_turns"],
-                    participants=meeting["participants"],
-                    target=meeting.get("target"),
-                    reply_to=reply_to, reply_quote=reply_quote,
-                    agenda_id=meeting.get("agenda_id"),
-                    attachments=attached,
-                    visibility=meeting.get("visibility", "public"),
-                    visible_to=list(meeting.get("visible_to") or []),
-                )
+            web_item = new_item(
+                message=message, source="web", status="done", acked=True,
+                mode=meeting.get("mode", "free"), mentioned=mentioned,
+                meeting_id=meeting["meeting_id"], topic=meeting["topic"],
+                meeting_turns=meeting["meeting_turns"],
+                participants=meeting["participants"],
+                target=meeting.get("target"),
+                reply_to=reply_to, reply_quote=reply_quote,
+                agenda_id=meeting.get("agenda_id"),
+                attachments=attached,
+                visibility=meeting.get("visibility", "public"),
+                visible_to=list(meeting.get("visible_to") or []),
             )
+            store.state["items"].append(web_item)
             meeting["ended"] = False
             set_agenda_status(find_agenda(meeting.get("agenda_id")), "active",
                               meeting["meeting_id"])
@@ -1039,6 +1160,8 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             store.save()
             # @클로드 지목이 붙은 claude pending(새 항목 또는 기존 항목)이면 루틴 웹훅
             notify_claude_pending(meeting["meeting_id"], origin="web")
+            # 대표님이 @제미나이/@gemini로 직접 지목하면 1회 응답 예약
+            notify_gemini_question(meeting["meeting_id"], web_item, message)
             return {"meeting_id": meeting["meeting_id"], "interjected": True,
                     "mentioned": mentioned, "reply_to": reply_to,
                     "participants": list(meeting["participants"]),
@@ -1081,20 +1204,19 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
         }
         set_agenda_status(agenda, "active", meeting_id)
         store.state["meetings"][meeting_id] = meeting
-        store.state["items"].append(
-            new_item(
-                message=message, source="web", status="done", acked=True,
-                mode=body.mode, mentioned=mentioned,
-                meeting_id=meeting_id, topic=message,
-                meeting_turns=turns, participants=participants,
-                target=body.target,
-                reply_to=reply_to, reply_quote=reply_quote,
-                agenda_id=agenda["id"] if agenda else None,
-                attachments=attached,
-                visibility=meeting_visibility,
-                visible_to=meeting["visible_to"],
-            )
+        web_item = new_item(
+            message=message, source="web", status="done", acked=True,
+            mode=body.mode, mentioned=mentioned,
+            meeting_id=meeting_id, topic=message,
+            meeting_turns=turns, participants=participants,
+            target=body.target,
+            reply_to=reply_to, reply_quote=reply_quote,
+            agenda_id=agenda["id"] if agenda else None,
+            attachments=attached,
+            visibility=meeting_visibility,
+            visible_to=meeting["visible_to"],
         )
+        store.state["items"].append(web_item)
         if body.mode == "free":
             agenda_line = f"\n[안건] {agenda['title']}" if agenda else ""
             created = queue_free(
@@ -1106,6 +1228,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             )
             store.save()
             notify_claude_pending(meeting_id, origin="web")
+            notify_gemini_question(meeting_id, web_item, message)
             return {"meeting_id": meeting_id, "mode": "free",
                     "delivered_to": [i["source"] for i in created],
                     "mentioned": mentioned, "reply_to": reply_to,
@@ -1125,6 +1248,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
         first = queue_turn(meeting, 1, prompt)
         store.save()
         notify_claude_pending(meeting_id, origin="web")
+        notify_gemini_question(meeting_id, web_item, message)
     return {"meeting_id": meeting_id, "mode": "round",
             "first_turn_id": first["id"], "assignee": first["source"],
             "reply_to": reply_to,
